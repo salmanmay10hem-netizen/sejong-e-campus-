@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Sejong Pulse</string>
+    <string name="widget_name">Sejong Pulse · Next 1 Thing</string>
+    <string name="widget_description">Shows your single highest-impact Sejong eCampus task, countdown, and unwatched VOD budget.</string>
+</resources>

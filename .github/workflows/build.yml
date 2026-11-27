@@ -2,9 +2,15 @@ name: Build APK
 
 on:
   workflow_dispatch:
+  pull_request:
+    branches: [ main ]
   push:
+    branches: [ main ]
     paths:
-      - '*.zip'
+      - 'app/**'
+      - 'build.gradle.kts'
+      - 'settings.gradle.kts'
+      - 'gradle.properties'
       - '.github/workflows/build.yml'
 
 permissions:
@@ -12,7 +18,7 @@ permissions:
 
 jobs:
   build:
-    name: Build eCampus Agent APK
+    name: Build Sejong Pulse APK
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -23,26 +29,16 @@ jobs:
           java-version: '17'
 
       - uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-version: '8.9'
-
-      - name: Extract Android project
-        shell: bash
-        run: |
-          set -euo pipefail
-          ZIP_FILE="EcampusAgent-Android-Project-RESTART.zip"
-          test -f "$ZIP_FILE"
-          mkdir extracted
-          unzip -q "$ZIP_FILE" -d extracted
-          test -f extracted/EcampusAgent/app/build.gradle.kts
 
       - name: Build debug APK
-        working-directory: extracted/EcampusAgent
-        run: gradle --no-daemon assembleDebug
+        run: chmod +x gradlew && ./gradlew --no-daemon assembleDebug
+
+      - name: Verify APK output
+        run: ls -lh app/build/outputs/apk/debug/app-debug.apk
 
       - uses: actions/upload-artifact@v4
         with:
-          name: ecampus-agent-apk
-          path: extracted/EcampusAgent/app/build/outputs/apk/debug/app-debug.apk
+          name: sejong-pulse-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
-          retention-days: 14
+          retention-days: 30
