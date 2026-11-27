@@ -2,10 +2,10 @@ package kr.ecampus.agent.ui.screens
 
 import android.app.Activity
 import android.content.Intent
+import android.graphics.Bitmap
 import android.speech.RecognizerIntent
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -21,16 +21,17 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import kr.ecampus.agent.data.ai.FsrsRating
+import kr.ecampus.agent.data.ai.GeminiAppBridge
 import kr.ecampus.agent.ui.PulseViewModel
 import kr.ecampus.agent.ui.components.BentoGlassCard
+import kr.ecampus.agent.ui.components.NeuralWaveformCanvas
+import kr.ecampus.agent.ui.components.SwipeableFlashcard
 import kr.ecampus.agent.ui.theme.PulseColors
+import java.io.ByteArrayOutputStream
 
 private enum class LabMode(val label: String) {
     TUTOR("Tutor"),
@@ -42,7 +43,6 @@ private enum class LabMode(val label: String) {
 @Composable
 fun GeminiTutorLabScreen(vm: PulseViewModel) {
     val ctx = LocalContext.current
-    val haptic = LocalHapticFeedback.current
 
     val messages by vm.tutorMessages.collectAsState()
     val loading by vm.tutorLoading.collectAsState()
@@ -51,11 +51,13 @@ fun GeminiTutorLabScreen(vm: PulseViewModel) {
     val audioSpeed by vm.audioSpeed.collectAsState()
     val flashcards by vm.flashcards.collectAsState()
     val examPlan by vm.examWarRoom.collectAsState()
+    val zenMode by vm.zenMode.collectAsState()
+    val geminiApiConnected by vm.geminiApiConnected.collectAsState()
+    val geminiVerified by vm.geminiVerified.collectAsState()
+    val geminiModel by vm.geminiModel.collectAsState()
 
     var mode by remember { mutableStateOf(LabMode.TUTOR) }
     var promptInput by remember { mutableStateOf("") }
-    var revealAnswer by remember { mutableStateOf(false) }
-    var showEli5 by remember { mutableStateOf(false) }
 
     val voiceLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -69,13 +71,38 @@ fun GeminiTutorLabScreen(vm: PulseViewModel) {
         }
     }
 
-    fun shareToGeminiApp(extra: String? = null) {
-        val send = Intent(Intent.ACTION_SEND).apply {
-            type = "text/plain"
-            putExtra(Intent.EXTRA_TEXT, vm.buildGeminiShareText(extra))
-            putExtra(Intent.EXTRA_TITLE, "Sejong Pulse → Gemini")
+    // Camera quick-capture for Korean whiteboard / handout vision analysis
+    val cameraLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.TakePicturePreview()
+    ) { bmp: Bitmap? ->
+        if (bmp != null) {
+            val baos = ByteArrayOutputStream()
+            bmp.compress(Bitmap.CompressFormat.JPEG, 82, baos)
+            vm.analyzeImageWithGemini(baos.toByteArray(), promptInput)
+            promptInput = ""
         }
-        ctx.startActivity(Intent.createChooser(send, "Open in Gemini App"))
+    }
+
+    // Gallery screenshot picker (e.g., Coursemos notice screenshot -> Gemini Vision OR direct Gemini Pro app!)
+    val imagePickerLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.GetContent()
+    ) { uri ->
+        if (uri != null) {
+            if (geminiApiConnected) {
+                val bytes = runCatching { ctx.contentResolver.openInputStream(uri)?.use { it.readBytes() } }.getOrNull()
+                if (bytes != null) {
+                    vm.analyzeImageWithGemini(bytes, promptInput)
+                    promptInput = ""
+                }
+            } else {
+                val msg = GeminiAppBridge.launchGeminiWithPrompt(
+                    ctx = ctx,
+                    prompt = vm.buildGeminiShareText(promptInput.ifBlank { "Translate this Korean screenshot and extract exact deadlines & micro-steps." }),
+                    imageUri = uri
+                )
+                vm.showBanner(msg)
+            }
+        }
     }
 
     val now = System.currentTimeMillis()
@@ -87,6 +114,7 @@ fun GeminiTutorLabScreen(vm: PulseViewModel) {
         contentPadding = PaddingValues(start = 18.dp, end = 18.dp, top = 48.dp, bottom = 112.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
+        // Header + Connect My Gemini pill
         item {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -96,17 +124,91 @@ fun GeminiTutorLabScreen(vm: PulseViewModel) {
                 Column(Modifier.weight(1f)) {
                     Text("Gemini Study Lab", style = MaterialTheme.typography.headlineLarge)
                     Text(
-                        text = if (vm.prefs.hasGeminiKey()) "Gemini 2.5 Flash & Pro API Connected" else "Offline Engine + 1-Tap Gemini App Share",
-                        color = PulseColors.AccentCalmCyan,
-                        fontSize = 12.sp
+                        text = when {
+                            geminiVerified -> "Connected Live · $geminiModel"
+                            geminiApiConnected -> "API Key Saved · Tap Connect to verify"
+                            else -> "Direct Gemini App & Web Bridge Ready"
+                        },
+                        color = if (geminiVerified) PulseColors.SuccessMint else PulseColors.AccentCalmCyan,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold
                     )
                 }
-                OutlinedButton(
-                    onClick = { shareToGeminiApp(promptInput.takeIf { it.isNotBlank() }) },
+                Button(
+                    onClick = { vm.setShowGeminiConnect(true) },
                     shape = RoundedCornerShape(999.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = PulseColors.AccentHyperViolet),
                     contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
                 ) {
-                    Text("Gemini App ↗", color = PulseColors.TextPrimary, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                    Text(
+                        text = if (geminiVerified) "✦ Live" else "✦ Connect",
+                        color = Color.White,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.ExtraBold
+                    )
+                }
+            }
+        }
+
+        // Reactive Multi-Layer Neural Waveform + Direct Gemini Pro Shortcuts
+        item {
+            BentoGlassCard(
+                accentGlow = if (loading || isSpeaking) PulseColors.AccentCalmCyan else PulseColors.AccentHyperViolet,
+                padding = 12.dp
+            ) {
+                NeuralWaveformCanvas(
+                    active = loading || isSpeaking,
+                    zenReducedMotion = zenMode
+                )
+                Spacer(Modifier.height(6.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(PulseColors.AccentFocusIndigo.copy(alpha = 0.24f))
+                            .border(1.dp, PulseColors.AccentFocusIndigo.copy(alpha = 0.6f), RoundedCornerShape(10.dp))
+                            .clickable {
+                                val msg = GeminiAppBridge.launchGeminiWithPrompt(
+                                    ctx,
+                                    vm.buildGeminiShareText(promptInput.takeIf { it.isNotBlank() })
+                                )
+                                vm.showBanner(msg)
+                            }
+                            .padding(vertical = 7.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text("Open Gemini App ↗", color = Color.White, fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                    }
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(PulseColors.AccentCalmCyan.copy(alpha = 0.16f))
+                            .border(1.dp, PulseColors.AccentCalmCyan.copy(alpha = 0.5f), RoundedCornerShape(10.dp))
+                            .clickable { vm.setShowGeminiWeb(true) }
+                            .padding(vertical = 7.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text("In-App Gemini Web", color = PulseColors.AccentCalmCyan, fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                    }
+                    Box(
+                        modifier = Modifier
+                            .weight(0.95f)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(PulseColors.SuccessMint.copy(alpha = 0.16f))
+                            .border(1.dp, PulseColors.SuccessMint.copy(alpha = 0.5f), RoundedCornerShape(10.dp))
+                            .clickable {
+                                vm.importGeminiReplySteps(GeminiAppBridge.readClipboard(ctx))
+                            }
+                            .padding(vertical = 7.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text("Import Reply", color = PulseColors.SuccessMint, fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                    }
                 }
             }
         }
@@ -149,22 +251,22 @@ fun GeminiTutorLabScreen(vm: PulseViewModel) {
                 item {
                     BentoGlassCard(accentGlow = PulseColors.AccentHyperViolet, padding = 14.dp) {
                         Text(
-                            "SOCRATIC TUTOR & KOREAN NOTICE TRANSLATOR",
+                            "MULTIMODAL SOCRATIC TUTOR · VOICE · VISION · TRANSLATOR",
                             color = PulseColors.AccentHyperViolet,
                             fontSize = 10.sp,
                             fontWeight = FontWeight.Bold,
-                            letterSpacing = 1.sp
+                            letterSpacing = 0.9.sp
                         )
                         Spacer(Modifier.height(8.dp))
                         OutlinedTextField(
                             value = promptInput,
                             onValueChange = { promptInput = it },
                             modifier = Modifier.fillMaxWidth(),
-                            placeholder = { Text("Paste Korean 공지사항 or ask a study question…", fontSize = 13.sp) },
+                            placeholder = { Text("Paste Korean 공지사항, ask a question, or snap a slide…", fontSize = 13.sp) },
                             maxLines = 4
                         )
                         Spacer(Modifier.height(10.dp))
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                             Button(
                                 onClick = {
                                     if (promptInput.isNotBlank()) {
@@ -176,18 +278,31 @@ fun GeminiTutorLabScreen(vm: PulseViewModel) {
                                 enabled = !loading,
                                 colors = ButtonDefaults.buttonColors(containerColor = PulseColors.AccentHyperViolet)
                             ) {
-                                Text(if (loading) "Thinking…" else "Ask Tutor", fontWeight = FontWeight.Bold)
+                                Text(if (loading) "Thinking…" else "Ask Gemini", fontWeight = FontWeight.Bold)
                             }
                             OutlinedButton(
                                 onClick = {
                                     val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
                                         putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-                                        putExtra(RecognizerIntent.EXTRA_PROMPT, "Ask Sejong Pulse or dictate brain-dump…")
+                                        putExtra(RecognizerIntent.EXTRA_PROMPT, "Speak to Sejong Pulse Gemini…")
                                     }
                                     runCatching { voiceLauncher.launch(intent) }
-                                }
+                                },
+                                contentPadding = PaddingValues(horizontal = 10.dp)
                             ) {
                                 Icon(Icons.Rounded.Mic, contentDescription = "Voice", tint = PulseColors.AccentCalmCyan, modifier = Modifier.size(18.dp))
+                            }
+                            OutlinedButton(
+                                onClick = { runCatching { cameraLauncher.launch(null) } },
+                                contentPadding = PaddingValues(horizontal = 10.dp)
+                            ) {
+                                Icon(Icons.Rounded.CameraAlt, contentDescription = "Scan Whiteboard", tint = PulseColors.UrgencyAmber, modifier = Modifier.size(18.dp))
+                            }
+                            OutlinedButton(
+                                onClick = { runCatching { imagePickerLauncher.launch("image/*") } },
+                                contentPadding = PaddingValues(horizontal = 10.dp)
+                            ) {
+                                Icon(Icons.Rounded.Image, contentDescription = "Pick Screenshot", tint = PulseColors.SuccessMint, modifier = Modifier.size(18.dp))
                             }
                         }
                     }
@@ -199,7 +314,7 @@ fun GeminiTutorLabScreen(vm: PulseViewModel) {
                         padding = 14.dp
                     ) {
                         Text(
-                            text = if (msg.isUser) "YOU" else "SEJONG PULSE TUTOR",
+                            text = if (msg.isUser) "YOU" else "SEJONG PULSE · GEMINI",
                             color = if (msg.isUser) PulseColors.AccentCalmCyan else PulseColors.AccentHyperViolet,
                             fontSize = 10.sp,
                             fontWeight = FontWeight.Bold
@@ -273,7 +388,7 @@ fun GeminiTutorLabScreen(vm: PulseViewModel) {
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(
-                            text = "FSRS Deck · ${dueCards.size} due now (${flashcards.size} total)",
+                            text = "FSRS Swipe Deck · ${dueCards.size} due (${flashcards.size} total)",
                             color = PulseColors.TextSecondary,
                             fontSize = 12.sp
                         )
@@ -291,89 +406,10 @@ fun GeminiTutorLabScreen(vm: PulseViewModel) {
                     }
                 } else {
                     item {
-                        BentoGlassCard(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable { revealAnswer = !revealAnswer },
-                            cornerRadius = 28.dp,
-                            accentGlow = PulseColors.AccentFocusIndigo,
-                            padding = 20.dp
-                        ) {
-                            Text(
-                                text = activeCard.courseName.uppercase(),
-                                color = PulseColors.AccentCalmCyan,
-                                fontSize = 10.sp,
-                                fontWeight = FontWeight.Bold,
-                                letterSpacing = 1.sp
-                            )
-                            Spacer(Modifier.height(12.dp))
-                            Text(
-                                text = activeCard.frontPrompt,
-                                color = PulseColors.TextPrimary,
-                                fontSize = 18.sp,
-                                fontWeight = FontWeight.Bold,
-                                lineHeight = 24.sp
-                            )
-                            Spacer(Modifier.height(14.dp))
-                            if (!revealAnswer) {
-                                Text("Tap card to reveal answer", color = PulseColors.TextMuted, fontSize = 12.sp)
-                            } else {
-                                HorizontalDivider(color = PulseColors.GlassStroke)
-                                Spacer(Modifier.height(12.dp))
-                                Text(
-                                    text = activeCard.backAnswer,
-                                    color = PulseColors.SuccessMint,
-                                    fontSize = 14.sp,
-                                    lineHeight = 20.sp
-                                )
-                            }
-
-                            AnimatedVisibility(showEli5) {
-                                Column(
-                                    modifier = Modifier
-                                        .padding(top = 12.dp)
-                                        .fillMaxWidth()
-                                        .clip(RoundedCornerShape(14.dp))
-                                        .background(PulseColors.CanvasOled.copy(alpha = 0.6f))
-                                        .padding(12.dp)
-                                ) {
-                                    Text("ELI5 HINT", color = PulseColors.UrgencyAmber, fontSize = 10.sp, fontWeight = FontWeight.Bold)
-                                    Spacer(Modifier.height(4.dp))
-                                    Text(activeCard.eli5Hint, color = PulseColors.TextPrimary, fontSize = 13.sp)
-                                }
-                            }
-
-                            Spacer(Modifier.height(16.dp))
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                OutlinedButton(
-                                    onClick = {
-                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                        vm.reviewFlashcard(activeCard, FsrsRating.AGAIN)
-                                        revealAnswer = false; showEli5 = false
-                                    },
-                                    modifier = Modifier.weight(1f)
-                                ) {
-                                    Text("Review Soon", color = PulseColors.UrgencyCoral, fontSize = 11.sp, fontWeight = FontWeight.Bold)
-                                }
-                                OutlinedButton(
-                                    onClick = { showEli5 = !showEli5 },
-                                    modifier = Modifier.weight(0.8f)
-                                ) {
-                                    Text("ELI5", color = PulseColors.UrgencyAmber, fontSize = 11.sp, fontWeight = FontWeight.Bold)
-                                }
-                                Button(
-                                    onClick = {
-                                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                        vm.reviewFlashcard(activeCard, FsrsRating.GOOD)
-                                        revealAnswer = false; showEli5 = false
-                                    },
-                                    modifier = Modifier.weight(1f),
-                                    colors = ButtonDefaults.buttonColors(containerColor = PulseColors.SuccessMint)
-                                ) {
-                                    Text("Got It ✓", color = PulseColors.CanvasOled, fontSize = 11.sp, fontWeight = FontWeight.ExtraBold)
-                                }
-                            }
-                        }
+                        SwipeableFlashcard(
+                            card = activeCard,
+                            onReview = { rating -> vm.reviewFlashcard(activeCard, rating) }
+                        )
                     }
                 }
             }

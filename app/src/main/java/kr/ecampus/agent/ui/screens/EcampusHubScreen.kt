@@ -72,8 +72,13 @@ fun EcampusHubScreen(vm: PulseViewModel) {
                         fontSize = 12.sp
                     )
                 }
-                IconButton(onClick = { vm.syncNow() }) {
-                    Icon(Icons.Rounded.Sync, contentDescription = "Sync", tint = PulseColors.AccentCalmCyan)
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    IconButton(onClick = { vm.setShowQuickAddTask(true) }) {
+                        Icon(Icons.Rounded.AddCircleOutline, contentDescription = "Add Task", tint = PulseColors.SuccessMint)
+                    }
+                    IconButton(onClick = { vm.syncNow() }) {
+                        Icon(Icons.Rounded.Sync, contentDescription = "Sync", tint = PulseColors.AccentCalmCyan)
+                    }
                 }
             }
         }

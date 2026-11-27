@@ -42,7 +42,20 @@ class SecurePrefs(ctx: Context) {
 
     var geminiApiKey: String
         get() = prefs.getString("gemini_api_key", "") ?: ""
-        set(v) = prefs.edit().putString("gemini_api_key", v.trim()).apply()
+        set(v) {
+            val clean = v.trim()
+            val changed = clean != prefs.getString("gemini_api_key", "")
+            prefs.edit().putString("gemini_api_key", clean).apply()
+            if (changed) geminiVerified = false
+        }
+
+    var geminiPreferredModel: String
+        get() = prefs.getString("gemini_preferred_model", "gemini-2.5-flash") ?: "gemini-2.5-flash"
+        set(v) = prefs.edit().putString("gemini_preferred_model", v).apply()
+
+    var geminiVerified: Boolean
+        get() = prefs.getBoolean("gemini_verified", false)
+        set(v) = prefs.edit().putBoolean("gemini_verified", v).apply()
 
     var telegramEnabled: Boolean
         get() = prefs.getBoolean("telegram_enabled", false)

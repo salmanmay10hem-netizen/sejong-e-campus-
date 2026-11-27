@@ -32,6 +32,7 @@ import kotlinx.coroutines.delay
 import kr.ecampus.agent.ui.PulseViewModel
 import kr.ecampus.agent.ui.components.AmbientAuraBackground
 import kr.ecampus.agent.ui.components.FloatingPulseDock
+import kr.ecampus.agent.ui.components.MomentumBurstOverlay
 import kr.ecampus.agent.ui.components.PulseTab
 import kr.ecampus.agent.ui.screens.*
 import kr.ecampus.agent.ui.theme.PulseColors
@@ -84,13 +85,16 @@ private fun SejongPulseRoot(vm: PulseViewModel) {
     val energy by vm.energyLevel.collectAsState()
     val zenMode by vm.zenMode.collectAsState()
     val banner by vm.bannerMessage.collectAsState()
+    val xpBurst by vm.xpBurst.collectAsState()
     val showSettings by vm.showSettings.collectAsState()
     val showWebView by vm.showWebViewLogin.collectAsState()
     val showBrainDump by vm.showBrainDump.collectAsState()
+    val showGeminiConnect by vm.showGeminiConnect.collectAsState()
+    val showGeminiWeb by vm.showGeminiWeb.collectAsState()
+    val showQuickAdd by vm.showQuickAddTask.collectAsState()
 
     val accent = PulseColors.forEnergy(energy)
 
-    // Auto-dismiss transient feedback banner after 4.5s
     LaunchedEffect(banner) {
         if (banner != null) {
             delay(4500L)
@@ -122,6 +126,13 @@ private fun SejongPulseRoot(vm: PulseViewModel) {
                 PulseTab.GEMINI -> GeminiTutorLabScreen(vm)
             }
         }
+
+        // Dopamine-safe XP Momentum particle burst on step/sprint wins
+        MomentumBurstOverlay(
+            burstEventId = xpBurst.first,
+            xpLabel = xpBurst.second,
+            zenReducedMotion = zenMode
+        )
 
         // Transient calm status pill banner
         AnimatedVisibility(
@@ -173,6 +184,15 @@ private fun SejongPulseRoot(vm: PulseViewModel) {
         }
         if (showBrainDump) {
             BrainDumpDialog(vm = vm, onDismiss = { vm.setShowBrainDump(false) })
+        }
+        if (showGeminiConnect) {
+            ConnectGeminiDialog(vm = vm, onDismiss = { vm.setShowGeminiConnect(false) })
+        }
+        if (showGeminiWeb) {
+            GeminiWebWorkspaceDialog(vm = vm, onDismiss = { vm.setShowGeminiWeb(false) })
+        }
+        if (showQuickAdd) {
+            QuickAddTaskDialog(vm = vm, onDismiss = { vm.setShowQuickAddTask(false) })
         }
     }
 }

@@ -14,8 +14,8 @@ android {
         applicationId = "kr.ecampus.agent"
         minSdk = 26
         targetSdk = 35
-        versionCode = 5
-        versionName = "2.0.0-pulse"
+        versionCode = 6
+        versionName = "2.5.0-pulse-gemini"
         vectorDrawables {
             useSupportLibrary = true
         }

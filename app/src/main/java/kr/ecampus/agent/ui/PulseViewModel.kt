@@ -16,12 +16,14 @@ import kr.ecampus.agent.data.db.DemoSemesterSeeder
 import kr.ecampus.agent.data.db.PulseDatabase
 import kr.ecampus.agent.data.model.*
 import kr.ecampus.agent.data.prefs.SecurePrefs
+import kr.ecampus.agent.data.sync.KoreanAcademicGlossary
 import kr.ecampus.agent.data.sync.SyncRepository
 import kr.ecampus.agent.data.sync.SyncWorker
 import kr.ecampus.agent.ui.components.PulseTab
 import kr.ecampus.agent.widget.PulseWidget
 import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.TimeUnit
 
 data class FocusSprintState(
     val linkedAssignmentId: String? = null,
@@ -81,6 +83,9 @@ class PulseViewModel(app: Application) : AndroidViewModel(app) {
     private val _momentum = MutableStateFlow(prefs.momentumStats())
     val momentum: StateFlow<MomentumStats> = _momentum
 
+    private val _xpBurst = MutableStateFlow(0L to "")
+    val xpBurst: StateFlow<Pair<Long, String>> = _xpBurst
+
     private val _isSyncing = MutableStateFlow(false)
     val isSyncing: StateFlow<Boolean> = _isSyncing
 
@@ -90,6 +95,24 @@ class PulseViewModel(app: Application) : AndroidViewModel(app) {
     private val _bannerMessage = MutableStateFlow<String?>(null)
     val bannerMessage: StateFlow<String?> = _bannerMessage
 
+    // Gemini Connection State
+    private val _geminiApiConnected = MutableStateFlow(prefs.hasGeminiKey())
+    val geminiApiConnected: StateFlow<Boolean> = _geminiApiConnected
+
+    private val _geminiVerified = MutableStateFlow(prefs.geminiVerified)
+    val geminiVerified: StateFlow<Boolean> = _geminiVerified
+
+    private val _geminiModel = MutableStateFlow(prefs.geminiPreferredModel)
+    val geminiModel: StateFlow<String> = _geminiModel
+
+    private val _geminiTestStatus = MutableStateFlow<String?>(null)
+    val geminiTestStatus: StateFlow<String?> = _geminiTestStatus
+
+    private val _geminiTesting = MutableStateFlow(false)
+    val geminiTesting: StateFlow<Boolean> = _geminiTesting
+
+    private val _liveBriefingOverride = MutableStateFlow<DailyBriefing?>(null)
+
     private val _focusState = MutableStateFlow(FocusSprintState())
     val focusState: StateFlow<FocusSprintState> = _focusState
 
@@ -98,7 +121,7 @@ class PulseViewModel(app: Application) : AndroidViewModel(app) {
             TutorMessage(
                 id = "welcome",
                 isUser = false,
-                text = "Hi! I'm Sejong Pulse. Ask me to explain a tough concept step-by-step, translate a Korean Coursemos notice, or break a scary assignment into tiny 2-minute sparks."
+                text = "Hi! I'm Sejong Pulse powered by Gemini. Ask me anything, snap a Korean whiteboard/screenshot, translate a Coursemos notice, or break a big assignment into tiny 2-minute sparks."
             )
         )
     )
@@ -119,6 +142,7 @@ class PulseViewModel(app: Application) : AndroidViewModel(app) {
     private val _examWarRoom = MutableStateFlow<String?>(null)
     val examWarRoom: StateFlow<String?> = _examWarRoom
 
+    // Overlays
     private val _showSettings = MutableStateFlow(false)
     val showSettings: StateFlow<Boolean> = _showSettings
 
@@ -128,16 +152,26 @@ class PulseViewModel(app: Application) : AndroidViewModel(app) {
     private val _showBrainDump = MutableStateFlow(false)
     val showBrainDump: StateFlow<Boolean> = _showBrainDump
 
+    private val _showGeminiConnect = MutableStateFlow(false)
+    val showGeminiConnect: StateFlow<Boolean> = _showGeminiConnect
+
+    private val _showGeminiWeb = MutableStateFlow(false)
+    val showGeminiWeb: StateFlow<Boolean> = _showGeminiWeb
+
+    private val _showQuickAddTask = MutableStateFlow(false)
+    val showQuickAddTask: StateFlow<Boolean> = _showQuickAddTask
+
     private var timerJob: Job? = null
 
-    /** Live reactive DailyBriefing automatically re-routed whenever energy or Room data changes! */
+    /** Reactive DailyBriefing combining Room state, Energy Mode, and live Gemini AI briefing when connected. */
     val briefing: StateFlow<DailyBriefing> = combine(
         assignments,
         vods,
         notices,
-        energyLevel
-    ) { a, v, n, e ->
-        gemini.buildLocalBriefing(a, v, n, e)
+        energyLevel,
+        _liveBriefingOverride
+    ) { a, v, n, e, override ->
+        override ?: gemini.buildLocalBriefing(a, v, n, e)
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), DailyBriefing())
 
     @OptIn(kotlinx.coroutines.FlowPreview::class)
@@ -160,13 +194,20 @@ class PulseViewModel(app: Application) : AndroidViewModel(app) {
         observeBriefingForWidget()
     }
 
-    fun selectTab(tab: PulseTab) {
-        _currentTab.value = tab
+    private fun triggerXpWin(xpDelta: Int, label: String, incrementSpark: Boolean = false) {
+        _momentum.value = prefs.awardMomentum(xpDelta, incrementSpark)
+        _xpBurst.value = System.currentTimeMillis() to label
     }
+
+    fun selectTab(tab: PulseTab) { _currentTab.value = tab }
 
     fun setEnergyLevel(level: EnergyLevel) {
         prefs.energyLevel = level
         _energyLevel.value = level
+        _liveBriefingOverride.value = null
+        if (prefs.hasGeminiKey() && (assignments.value.isNotEmpty() || vods.value.isNotEmpty())) {
+            refreshLiveGeminiBriefing(silent = true)
+        }
     }
 
     fun toggleZenMode() {
@@ -178,7 +219,63 @@ class PulseViewModel(app: Application) : AndroidViewModel(app) {
     fun setShowSettings(open: Boolean) { _showSettings.value = open }
     fun setShowWebViewLogin(open: Boolean) { _showWebViewLogin.value = open }
     fun setShowBrainDump(open: Boolean) { _showBrainDump.value = open }
+    fun setShowGeminiConnect(open: Boolean) {
+        _showGeminiConnect.value = open
+        if (!open) _geminiTestStatus.value = null
+    }
+    fun setShowGeminiWeb(open: Boolean) { _showGeminiWeb.value = open }
+    fun setShowQuickAddTask(open: Boolean) { _showQuickAddTask.value = open }
     fun clearBanner() { _bannerMessage.value = null }
+    fun showBanner(msg: String) { _bannerMessage.value = msg }
+
+    // --- Direct Gemini Connection & Live Verification ---
+    fun saveAndTestGeminiConnection(apiKey: String, preferredModel: String) {
+        prefs.geminiApiKey = apiKey
+        prefs.geminiPreferredModel = preferredModel
+        _geminiApiConnected.value = prefs.hasGeminiKey()
+        _geminiModel.value = preferredModel
+
+        if (apiKey.isBlank()) {
+            prefs.geminiVerified = false
+            _geminiVerified.value = false
+            _geminiTestStatus.value = "API key cleared — using free Gemini Pro App & Web bridge."
+            return
+        }
+
+        _geminiTesting.value = true
+        _geminiTestStatus.value = "Testing connection to $preferredModel…"
+        viewModelScope.launch {
+            val res = gemini.testConnection()
+            _geminiTesting.value = false
+            if (res.text != null && res.error == null) {
+                _geminiVerified.value = true
+                _geminiTestStatus.value = "✅ Connected to ${res.modelUsed} (${res.latencyMs}ms): ${res.text}"
+                _bannerMessage.value = "Gemini connected! Refreshing your AI study briefing…"
+                refreshLiveGeminiBriefing(silent = true)
+            } else {
+                _geminiVerified.value = false
+                _geminiTestStatus.value = "❌ Connection failed: ${res.error ?: "Check API key"}"
+            }
+        }
+    }
+
+    fun refreshLiveGeminiBriefing(silent: Boolean = false) {
+        if (!prefs.hasGeminiKey()) {
+            if (!silent) _showGeminiConnect.value = true
+            return
+        }
+        viewModelScope.launch {
+            if (!silent) _bannerMessage.value = "Asking ${_geminiModel.value} for your Next 1 Thing…"
+            val aiBrief = gemini.buildDailyBriefing(
+                assignments = assignments.value,
+                vods = vods.value,
+                notices = notices.value,
+                energy = _energyLevel.value
+            )
+            _liveBriefingOverride.value = aiBrief
+            if (!silent) _bannerMessage.value = "Gemini updated your Next 1 Thing!"
+        }
+    }
 
     fun saveSettings(
         studentId: String,
@@ -194,6 +291,8 @@ class PulseViewModel(app: Application) : AndroidViewModel(app) {
         prefs.telegramEnabled = telegramEnabled
         prefs.telegramBotToken = telegramToken
         prefs.telegramChatId = telegramChatId
+        _geminiApiConnected.value = prefs.hasGeminiKey()
+        _geminiVerified.value = prefs.geminiVerified
         if (prefs.canSync()) SyncWorker.schedule(ctx)
         _showSettings.value = false
         _bannerMessage.value = "Settings encrypted & saved."
@@ -219,8 +318,9 @@ class PulseViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             runCatching { syncRepo.runFullSync(notifyTelegramIfChanged = true) }
                 .onSuccess { out ->
+                    _liveBriefingOverride.value = out.briefing
                     _syncStatus.value = "Synced · ${out.courseCount} courses"
-                    _bannerMessage.value = "Synced ${out.courseCount} courses · ${out.openAssignmentCount} open assignments · ${out.openVodCount} VODs"
+                    _bannerMessage.value = "Synced ${out.courseCount} courses · ${out.openAssignmentCount} open tasks · ${out.openVodCount} VODs"
                 }
                 .onFailure { err ->
                     _syncStatus.value = "Sync needs attention"
@@ -233,9 +333,44 @@ class PulseViewModel(app: Application) : AndroidViewModel(app) {
     fun loadDemoSemester() {
         viewModelScope.launch {
             DemoSemesterSeeder.seed(dao)
+            _liveBriefingOverride.value = null
             _syncStatus.value = "Demo Semester Active"
             _showSettings.value = false
             _bannerMessage.value = "Loaded realistic Sejong Demo Semester — explore every ADHD flow!"
+        }
+    }
+
+    // --- Quick-Add Off-Portal Task / Exam ---
+    fun quickAddTask(title: String, courseName: String, hoursFromNow: Int, estMinutes: Int) {
+        val clean = title.trim()
+        if (clean.isBlank()) return
+        viewModelScope.launch {
+            val dueMs = System.currentTimeMillis() + TimeUnit.HOURS.toMillis(hoursFromNow.coerceAtLeast(1).toLong())
+            val id = "custom_${UUID.randomUUID().toString().take(8)}"
+            val entity = AssignmentEntity(
+                id = id,
+                courseId = "custom",
+                courseName = courseName.trim().ifBlank { "Personal Study" },
+                titleKr = clean,
+                titleEn = clean,
+                dueEpochMs = dueMs,
+                dueText = KoreanAcademicGlossary.formatDueInHuman(dueMs),
+                submissionStatus = "NOT_SUBMITTED",
+                estimatedMinutes = estMinutes.coerceIn(5, 180),
+                energyLevel = _energyLevel.value.id,
+                microStepsJson = json.encodeToString(
+                    listOf(
+                        MicroStep("s1", "Open workspace and write 1-line title for '$clean'", 2, false),
+                        MicroStep("s2", "Complete first messy 10m spark", 10, false),
+                        MicroStep("s3", "Review & finalize", 8, false)
+                    )
+                )
+            )
+            dao.upsertAssignment(entity)
+            _liveBriefingOverride.value = null
+            _showQuickAddTask.value = false
+            _bannerMessage.value = "Added '$clean' — ready for a 10m Spark!"
+            if (prefs.hasGeminiKey()) decomposeAssignment(entity, ultraTiny = false)
         }
     }
 
@@ -245,9 +380,10 @@ class PulseViewModel(app: Application) : AndroidViewModel(app) {
 
     fun decomposeAssignment(assignment: AssignmentEntity, ultraTiny: Boolean = false) {
         viewModelScope.launch {
-            _bannerMessage.value = if (ultraTiny) "Shrinking Step 1 to under 60 seconds…" else "Breaking into 5-min Micro-Sparks…"
+            _bannerMessage.value = if (ultraTiny) "Shrinking Step 1 to under 60 seconds…" else "Gemini is breaking into 5-min Micro-Sparks…"
             val steps = gemini.decomposeAssignment(assignment, ultraTiny)
             dao.updateAssignmentMicroSteps(assignment.id, json.encodeToString(steps))
+            _liveBriefingOverride.value = null
             _bannerMessage.value = "Micro-Sparks updated for ${assignment.titleEn}"
         }
     }
@@ -259,7 +395,7 @@ class PulseViewModel(app: Application) : AndroidViewModel(app) {
             }
             dao.updateAssignmentMicroSteps(assignment.id, json.encodeToString(steps))
             if (steps.firstOrNull { it.id == stepId }?.done == true) {
-                _momentum.value = prefs.awardMomentum(15)
+                triggerXpWin(15, "+15 XP · Step Cleared!")
             }
         }
     }
@@ -268,9 +404,10 @@ class PulseViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             val next = if (assignment.submissionStatus == "SUBMITTED") "NOT_SUBMITTED" else "SUBMITTED"
             dao.updateAssignmentStatus(assignment.id, next)
+            _liveBriefingOverride.value = null
             if (next == "SUBMITTED") {
-                _momentum.value = prefs.awardMomentum(60, incrementSpark = true)
-                _bannerMessage.value = "Momentum +60 XP! Marked '${assignment.titleEn}' submitted."
+                triggerXpWin(60, "+60 XP · Submitted!", incrementSpark = true)
+                _bannerMessage.value = "Marked '${assignment.titleEn}' submitted!"
             }
         }
     }
@@ -283,9 +420,48 @@ class PulseViewModel(app: Application) : AndroidViewModel(app) {
                 watched = if (nextComplete) vod.durationSeconds else 0,
                 status = if (nextComplete) "COMPLETE" else "INCOMPLETE"
             )
+            _liveBriefingOverride.value = null
             if (nextComplete) {
-                _momentum.value = prefs.awardMomentum(35)
-                _bannerMessage.value = "VOD attendance logged (+35 XP)!"
+                triggerXpWin(35, "+35 XP · VOD Complete!")
+            }
+        }
+    }
+
+    /** Imports a bulleted/numbered reply copied from the user's Gemini Pro app straight into Micro-Sparks. */
+    fun importGeminiReplySteps(pastedText: String) {
+        val steps = gemini.parseImportedGeminiSteps(pastedText)
+        if (steps.isEmpty()) {
+            _bannerMessage.value = "Clipboard didn't look like a checklist — copy Gemini's numbered steps first."
+            return
+        }
+        viewModelScope.launch {
+            val targetId = briefing.value.nextOneThing.taskId
+            val target = assignments.value.firstOrNull { it.id == targetId }
+                ?: assignments.value.firstOrNull { it.submissionStatus == "NOT_SUBMITTED" }
+
+            if (target != null) {
+                dao.updateAssignmentMicroSteps(target.id, json.encodeToString(steps))
+                _liveBriefingOverride.value = null
+                triggerXpWin(20, "+20 XP · Gemini Plan Imported!")
+                _bannerMessage.value = "Imported ${steps.size} Gemini micro-steps into '${target.titleEn}'!"
+            } else {
+                val id = "gem_${UUID.randomUUID().toString().take(8)}"
+                dao.upsertAssignment(
+                    AssignmentEntity(
+                        id = id,
+                        courseId = "gemini",
+                        courseName = "Gemini Plan",
+                        titleKr = steps.first().text,
+                        titleEn = "Gemini Action Plan",
+                        dueText = "Imported now",
+                        submissionStatus = "NOT_SUBMITTED",
+                        estimatedMinutes = steps.sumOf { it.minutes },
+                        energyLevel = _energyLevel.value.id,
+                        microStepsJson = json.encodeToString(steps)
+                    )
+                )
+                triggerXpWin(20, "+20 XP · Gemini Plan Created!")
+                _bannerMessage.value = "Created a new task with ${steps.size} steps from Gemini!"
             }
         }
     }
@@ -314,7 +490,7 @@ class PulseViewModel(app: Application) : AndroidViewModel(app) {
             val next = if (block.status == "COMPLETED") "PLANNED" else "COMPLETED"
             dao.updateStudyBlockStatus(block.id, next)
             if (next == "COMPLETED") {
-                _momentum.value = prefs.awardMomentum(40, incrementSpark = true)
+                triggerXpWin(40, "+40 XP · Block Complete!", incrementSpark = true)
             }
         }
     }
@@ -406,7 +582,7 @@ class PulseViewModel(app: Application) : AndroidViewModel(app) {
                         isRunning = false,
                         completedJustNow = true
                     )
-                    _momentum.value = prefs.awardMomentum(50, incrementSpark = true)
+                    triggerXpWin(50, "+50 XP · Sprint Complete!", incrementSpark = true)
                     break
                 } else {
                     _focusState.value = _focusState.value.copy(remainingSeconds = nextRem)
@@ -460,15 +636,40 @@ class PulseViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch { dao.deleteBrainDump(id) }
     }
 
-    // --- Gemini Tutor Lab, Audio Overview, FSRS Flashcards, Exam War Room ---
+    // --- Gemini Tutor Lab, Multimodal Vision, Audio Overview, FSRS, Exam War Room ---
     fun askTutor(question: String) {
         val clean = question.trim()
         if (clean.isBlank() || _tutorLoading.value) return
-        _tutorMessages.value = _tutorMessages.value + TutorMessage(UUID.randomUUID().toString(), true, clean)
+        val historySnapshot = _tutorMessages.value
+        _tutorMessages.value = historySnapshot + TutorMessage(UUID.randomUUID().toString(), true, clean)
         _tutorLoading.value = true
         viewModelScope.launch {
-            val reply = gemini.askSocraticTutor(clean, courses.value, assignments.value, notices.value)
-            _tutorMessages.value = _tutorMessages.value + TutorMessage(UUID.randomUUID().toString(), false, reply)
+            val res = gemini.askSocraticTutor(clean, historySnapshot, courses.value, assignments.value, notices.value)
+            _geminiVerified.value = prefs.geminiVerified
+            _tutorMessages.value = _tutorMessages.value + TutorMessage(
+                id = UUID.randomUUID().toString(),
+                isUser = false,
+                text = res.text ?: "Couldn't reach Gemini right now — tap Send to Gemini App!"
+            )
+            _tutorLoading.value = false
+        }
+    }
+
+    fun analyzeImageWithGemini(jpegBytes: ByteArray, note: String = "") {
+        if (_tutorLoading.value) return
+        val userLabel = if (note.isBlank()) "📸 [Scanned Whiteboard / Korean Screenshot]" else "📸 $note"
+        _tutorMessages.value = _tutorMessages.value + TutorMessage(UUID.randomUUID().toString(), true, userLabel)
+        _tutorLoading.value = true
+        viewModelScope.launch {
+            val res = gemini.analyzeImageWithGemini(
+                jpegBytes = jpegBytes,
+                note = note.ifBlank { "Translate any Korean text, explain the concept clearly for an ADHD student, and list deadlines + a 2-minute next step." }
+            )
+            _tutorMessages.value = _tutorMessages.value + TutorMessage(
+                id = UUID.randomUUID().toString(),
+                isUser = false,
+                text = res.text ?: "Vision request failed — verify Gemini connection."
+            )
             _tutorLoading.value = false
         }
     }
@@ -516,7 +717,7 @@ class PulseViewModel(app: Application) : AndroidViewModel(app) {
             val updated = FsrsScheduler.review(card, rating)
             dao.upsertFlashcard(updated)
             if (rating == FsrsRating.GOOD) {
-                _momentum.value = prefs.awardMomentum(10)
+                triggerXpWin(10, "+10 XP · Got It!")
             }
         }
     }

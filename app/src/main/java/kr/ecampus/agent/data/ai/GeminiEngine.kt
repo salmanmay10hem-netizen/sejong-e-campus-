@@ -1,5 +1,6 @@
 package kr.ecampus.agent.data.ai
 
+import android.util.Base64
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
@@ -17,47 +18,86 @@ import java.util.Calendar
 import java.util.UUID
 import java.util.concurrent.TimeUnit
 
+data class GeminiApiResult(
+    val text: String?,
+    val error: String? = null,
+    val latencyMs: Long = 0L,
+    val modelUsed: String = ""
+)
+
 /**
- * Dual-Mode Gemini AI & ADHD Cognitive Engine:
- * - When an optional Gemini API key is saved in EncryptedSharedPreferences:
- *   calls Gemini 2.5 Flash / Gemini 2.5 Pro with strict JSON output & automatic PII redaction.
- * - When no API key is configured:
- *   runs a smart, zero-cost deterministic ADHD cognitive engine + prepares rich prompts for
- *   1-tap sharing to the user's installed Gemini app (Google AI Pro).
+ * Dual-Mode Gemini AI & ADHD Cognitive Engine v2.5:
+ * - Direct Gemini 2.5 Flash & 2.5 Pro REST API (text + multimodal vision + multi-turn history + live connection test)
+ * - Automatic PII redaction (strips student IDs, Korean phone numbers, emails)
+ * - Seamless zero-key fallback + direct Gemini App / Gemini Web bridge + Clipboard Reply Importer
  */
 class GeminiEngine(private val prefs: SecurePrefs) {
 
     private val http = OkHttpClient.Builder()
         .connectTimeout(20, TimeUnit.SECONDS)
-        .readTimeout(45, TimeUnit.SECONDS)
+        .readTimeout(50, TimeUnit.SECONDS)
         .build()
 
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
     private val mediaJson = "application/json; charset=utf-8".toMediaType()
 
-    private suspend fun callGemini(
+    private fun extractCleanJson(raw: String): String {
+        val trimmed = raw.trim()
+        if (trimmed.startsWith("```")) {
+            return trimmed
+                .removePrefix("```json")
+                .removePrefix("```")
+                .removeSuffix("```")
+                .trim()
+        }
+        return trimmed
+    }
+
+    private suspend fun callGeminiDetailed(
         model: String,
         systemInstruction: String,
         userPrompt: String,
+        history: List<TutorMessage> = emptyList(),
+        imageJpegBytes: ByteArray? = null,
         expectJson: Boolean = false
-    ): String? = withContext(Dispatchers.IO) {
+    ): GeminiApiResult = withContext(Dispatchers.IO) {
         val apiKey = prefs.geminiApiKey
-        if (apiKey.isBlank()) return@withContext null
+        if (apiKey.isBlank()) return@withContext GeminiApiResult(null, "No Gemini API key configured")
 
-        val safePrompt = prefs.redactPii(userPrompt)
+        val startMs = System.currentTimeMillis()
+        val contentsArray = JSONArray()
+
+        // Include recent multi-turn conversation history when present
+        history.takeLast(8).forEach { msg ->
+            contentsArray.put(
+                JSONObject()
+                    .put("role", if (msg.isUser) "user" else "model")
+                    .put("parts", JSONArray().put(JSONObject().put("text", prefs.redactPii(msg.text))))
+            )
+        }
+
+        val currentParts = JSONArray().apply {
+            put(JSONObject().put("text", prefs.redactPii(userPrompt)))
+            if (imageJpegBytes != null && imageJpegBytes.isNotEmpty()) {
+                val b64 = Base64.encodeToString(imageJpegBytes, Base64.NO_WRAP)
+                put(
+                    JSONObject().put(
+                        "inline_data",
+                        JSONObject()
+                            .put("mime_type", "image/jpeg")
+                            .put("data", b64)
+                    )
+                )
+            }
+        }
+        contentsArray.put(JSONObject().put("role", "user").put("parts", currentParts))
+
         val payload = JSONObject().apply {
             put(
                 "system_instruction",
                 JSONObject().put("parts", JSONArray().put(JSONObject().put("text", systemInstruction)))
             )
-            put(
-                "contents",
-                JSONArray().put(
-                    JSONObject()
-                        .put("role", "user")
-                        .put("parts", JSONArray().put(JSONObject().put("text", safePrompt)))
-                )
-            )
+            put("contents", contentsArray)
             if (expectJson) {
                 put("generationConfig", JSONObject().put("responseMimeType", "application/json"))
             }
@@ -71,18 +111,49 @@ class GeminiEngine(private val prefs: SecurePrefs) {
 
         runCatching {
             http.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) return@use null
+                val latency = System.currentTimeMillis() - startMs
                 val body = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) {
+                    val apiMsg = runCatching {
+                        JSONObject(body).optJSONObject("error")?.optString("message")
+                    }.getOrNull()
+                    return@use GeminiApiResult(
+                        text = null,
+                        error = apiMsg?.ifBlank { "HTTP ${resp.code}" } ?: "HTTP ${resp.code}",
+                        latencyMs = latency,
+                        modelUsed = model
+                    )
+                }
                 val root = JSONObject(body)
-                root.optJSONArray("candidates")
+                val text = root.optJSONArray("candidates")
                     ?.optJSONObject(0)
                     ?.optJSONObject("content")
                     ?.optJSONArray("parts")
                     ?.optJSONObject(0)
                     ?.optString("text")
                     ?.trim()
+                GeminiApiResult(text = text, error = null, latencyMs = latency, modelUsed = model)
             }
-        }.getOrNull()
+        }.getOrElse { err ->
+            GeminiApiResult(
+                text = null,
+                error = err.message ?: "Network error reaching Gemini",
+                latencyMs = System.currentTimeMillis() - startMs,
+                modelUsed = model
+            )
+        }
+    }
+
+    /** Verifies the user's Gemini API key live and returns latency + model confirmation. */
+    suspend fun testConnection(): GeminiApiResult {
+        val model = prefs.geminiPreferredModel
+        val res = callGeminiDetailed(
+            model = model,
+            systemInstruction = "Reply in 5 words or fewer confirming Sejong Pulse is connected.",
+            userPrompt = "Ping from Sejong Pulse Android app."
+        )
+        prefs.geminiVerified = (res.text != null && res.error == null)
+        return res
     }
 
     /** 1) Daily Executive Briefing ("Next 1 Thing" Anchor) */
@@ -124,9 +195,9 @@ class GeminiEngine(private val prefs: SecurePrefs) {
             translatedAlerts[{course,originalKr,clearEn,actionRequired}], encouragementNote.
         """.trimIndent()
 
-        val raw = callGemini("gemini-2.5-flash", system, summaryContext, expectJson = true)
-            ?: return fallback
-        return runCatching { json.decodeFromString<DailyBriefing>(raw) }.getOrElse { fallback }
+        val res = callGeminiDetailed(prefs.geminiPreferredModel, system, summaryContext, expectJson = true)
+        val raw = res.text ?: return fallback
+        return runCatching { json.decodeFromString<DailyBriefing>(extractCleanJson(raw)) }.getOrElse { fallback }
     }
 
     fun buildLocalBriefing(
@@ -139,7 +210,6 @@ class GeminiEngine(private val prefs: SecurePrefs) {
         val openVods = vods.filter { it.attendanceStatus == "INCOMPLETE" }
         val totalVodMins = openVods.sumOf { ((it.durationSeconds - it.watchedSeconds).coerceAtLeast(0) + 59) / 60 }
 
-        // Route best Next 1 Thing based on ADHD Energy State
         val pickedAssignment = when (energy) {
             EnergyLevel.LOW_BATTERY -> openAssignments.firstOrNull { it.energyLevel == "LOW" }
                 ?: openAssignments.minByOrNull { it.estimatedMinutes }
@@ -240,9 +310,9 @@ class GeminiEngine(private val prefs: SecurePrefs) {
         """.trimIndent()
 
         val prompt = "Course: ${assignment.courseName}\nTitle: ${assignment.titleEn}\nKorean: ${assignment.titleKr}\nDetails: ${assignment.descriptionEn.orEmpty()}"
-        val raw = callGemini("gemini-2.5-flash", system, prompt, expectJson = true)
-        if (raw != null) {
-            runCatching { json.decodeFromString<List<MicroStep>>(raw) }
+        val res = callGeminiDetailed(prefs.geminiPreferredModel, system, prompt, expectJson = true)
+        res.text?.let { raw ->
+            runCatching { json.decodeFromString<List<MicroStep>>(extractCleanJson(raw)) }
                 .getOrNull()
                 ?.takeIf { it.isNotEmpty() }
                 ?.let { return it }
@@ -267,7 +337,7 @@ class GeminiEngine(private val prefs: SecurePrefs) {
         }
     }
 
-    /** 3) Zero-Guilt Liquid Rescheduler (reflows skipped/planned blocks into open daytime slots with 10m buffers) */
+    /** 3) Zero-Guilt Liquid Rescheduler */
     fun reflowLiquidSchedule(
         existingBlocks: List<StudyBlockEntity>,
         assignments: List<AssignmentEntity>,
@@ -277,13 +347,11 @@ class GeminiEngine(private val prefs: SecurePrefs) {
         val now = System.currentTimeMillis()
         val cal = Calendar.getInstance().apply {
             timeInMillis = now + TimeUnit.MINUTES.toMillis(15)
-            // Snap to next 15-minute mark
             val min = get(Calendar.MINUTE)
             val rounded = ((min + 14) / 15) * 15
             set(Calendar.MINUTE, rounded)
             set(Calendar.SECOND, 0)
             set(Calendar.MILLISECOND, 0)
-            // Protect sleep hours (23:30 - 08:00)
             if (get(Calendar.HOUR_OF_DAY) >= 23 || get(Calendar.HOUR_OF_DAY) < 8) {
                 if (get(Calendar.HOUR_OF_DAY) >= 23) add(Calendar.DAY_OF_YEAR, 1)
                 set(Calendar.HOUR_OF_DAY, 9)
@@ -294,7 +362,6 @@ class GeminiEngine(private val prefs: SecurePrefs) {
         val completed = existingBlocks.filter { it.status == "COMPLETED" }
         val toReflow = existingBlocks.filter { it.status != "COMPLETED" }.toMutableList()
 
-        // If empty, auto-seed from open assignments
         if (toReflow.isEmpty()) {
             assignments.filter { it.submissionStatus == "NOT_SUBMITTED" }.take(3).forEach { a ->
                 toReflow += StudyBlockEntity(
@@ -338,7 +405,6 @@ class GeminiEngine(private val prefs: SecurePrefs) {
                 TimeUnit.MINUTES.toMillis(15),
                 TimeUnit.MINUTES.toMillis(50)
             )
-            // Keep outside sleep window
             val checkCal = Calendar.getInstance().apply { timeInMillis = cursorMs }
             if (checkCal.get(Calendar.HOUR_OF_DAY) >= 23) {
                 checkCal.add(Calendar.DAY_OF_YEAR, 1)
@@ -352,13 +418,12 @@ class GeminiEngine(private val prefs: SecurePrefs) {
                 endEpochMs = newEnd,
                 status = if (blk.startEpochMs < now) "RESCHEDULED" else "PLANNED"
             )
-            // Insert 10-minute ADHD recovery buffer between sprints
             cursorMs = newEnd + TimeUnit.MINUTES.toMillis(10)
         }
         return result.sortedBy { it.startEpochMs }
     }
 
-    /** 4) Audio Overview Script Generator (NotebookLM-style 4-minute conversational script for TTS) */
+    /** 4) Audio Overview Script Generator (NotebookLM-style conversational script for TTS) */
     suspend fun generateAudioOverviewScript(
         courses: List<CourseEntity>,
         assignments: List<AssignmentEntity>,
@@ -388,7 +453,7 @@ class GeminiEngine(private val prefs: SecurePrefs) {
             5) Calm encouraging sign-off.
         """.trimIndent()
 
-        callGemini("gemini-2.5-flash", system, context, expectJson = false)?.let { return it }
+        callGeminiDetailed(prefs.geminiPreferredModel, system, context).text?.let { return it }
 
         val topAssign = assignments.firstOrNull { it.submissionStatus == "NOT_SUBMITTED" }
         val openVods = vods.filter { it.attendanceStatus == "INCOMPLETE" }
@@ -412,7 +477,7 @@ class GeminiEngine(private val prefs: SecurePrefs) {
         }
     }
 
-    /** 5) FSRS Flashcard Generator from Courses & Assignments */
+    /** 5) FSRS Flashcard Generator */
     suspend fun generateFlashcardsFromCourses(
         courses: List<CourseEntity>,
         assignments: List<AssignmentEntity>
@@ -426,10 +491,10 @@ class GeminiEngine(private val prefs: SecurePrefs) {
             Generate 4 concise active-recall flashcards for a Sejong University student based on these courses and topics.
             Output STRICT JSON array: [{"courseName":"...","frontPrompt":"...","backAnswer":"...","eli5Hint":"..."}]
         """.trimIndent()
-        val raw = callGemini("gemini-2.5-flash", system, ctx, expectJson = true)
-        if (raw != null) {
+        val res = callGeminiDetailed(prefs.geminiPreferredModel, system, ctx, expectJson = true)
+        res.text?.let { raw ->
             runCatching {
-                val arr = JSONArray(raw)
+                val arr = JSONArray(extractCleanJson(raw))
                 List(arr.length()) { i ->
                     val o = arr.getJSONObject(i)
                     FlashcardEntity(
@@ -468,43 +533,91 @@ class GeminiEngine(private val prefs: SecurePrefs) {
         )
     }
 
-    /** 6) Socratic Guided Tutor + Korean Translator */
+    /** 6) Multi-turn Socratic Guided Tutor + Korean Translator */
     suspend fun askSocraticTutor(
         question: String,
+        history: List<TutorMessage>,
         courses: List<CourseEntity>,
         assignments: List<AssignmentEntity>,
         notices: List<NoticeEntity>
-    ): String {
+    ): GeminiApiResult {
         val ctx = buildString {
-            appendLine("Student's Courses: ${courses.joinToString { it.nameEn }}")
+            appendLine("[Sejong Student Context]")
+            appendLine("Courses: ${courses.joinToString { it.nameEn }}")
             appendLine("Open Assignments: ${assignments.filter { it.submissionStatus == "NOT_SUBMITTED" }.joinToString { "${it.titleEn} (${it.dueText})" }}")
             appendLine("Notices: ${notices.take(3).joinToString { it.summaryEn }}")
-            appendLine("\nStudent Question: $question")
+            appendLine("\n[Student Message]\n$question")
         }
         val system = """
-            You are Sejong Pulse, a warm LearnLM-style Socratic tutor for an ADHD university student.
-            Avoid walls of text. Use short punchy bullets, analogies, and end with ONE gentle guiding question or tiny 2-minute next step.
-            If the student pasted Korean Coursemos text, translate it cleanly into English and extract exact action items.
+            You are Sejong Pulse, a warm LearnLM-style Socratic tutor for an ADHD university student at Sejong University.
+            Avoid walls of text. Use short punchy bullets, vivid analogies, and end with ONE gentle guiding question or tiny 2-minute next step.
+            If the student pasted Korean Coursemos text, translate it cleanly into natural English and extract exact deadlines & action items.
         """.trimIndent()
 
-        callGemini("gemini-2.5-pro", system, ctx, expectJson = false)?.let { return it }
+        if (prefs.hasGeminiKey()) {
+            val res = callGeminiDetailed(
+                model = prefs.geminiPreferredModel,
+                systemInstruction = system,
+                userPrompt = ctx,
+                history = history
+            )
+            if (res.text != null) {
+                prefs.geminiVerified = true
+                return res
+            }
+            if (res.error != null) {
+                return GeminiApiResult(
+                    text = "⚠️ Gemini API returned an error: ${res.error}\n\nTip: Tap 'Connect Gemini' above to verify your API key, or tap 'Send to Gemini App' to use your Google AI Pro subscription directly.",
+                    error = res.error
+                )
+            }
+        }
 
         val translated = KoreanAcademicGlossary.translateAcademicText(question)
         val hasKorean = question.any { it in '\uAC00'..'\uD7A3' }
-        return buildString {
+        val local = buildString {
             if (hasKorean) {
-                appendLine("🇰🇷 → 🇬🇧 **Glossary Translation**")
+                appendLine("🇰🇷 → 🇬🇧 Glossary Translation")
                 appendLine(translated)
                 appendLine()
             }
-            appendLine("⚡ **ADHD Socratic Breakdown**")
-            appendLine("1. **Tiny Anchor**: Pick just one small piece of this question to solve in 5 minutes.")
-            appendLine("2. **Check Your Context**: You currently have ${assignments.count { it.submissionStatus == "NOT_SUBMITTED" }} open assignments.")
-            appendLine("3. **Next Step**: Add a Gemini API key in Settings for live Gemini 2.5 Pro tutoring, OR tap **Share to Gemini App** below to run this exact prompt in your Google AI Pro app!")
+            appendLine("⚡ ADHD Socratic Starter")
+            appendLine("1. Anchor: Pick just one small piece of this question to solve in 5 minutes.")
+            appendLine("2. Open Tasks: ${assignments.count { it.submissionStatus == "NOT_SUBMITTED" }} open assignments synced.")
+            appendLine("3. Connect Your Gemini: Tap 'Connect Gemini' above (free AI Studio API key OR 1-tap direct Gemini Pro App launch) for full AI tutoring!")
         }
+        return GeminiApiResult(text = local)
     }
 
-    /** 7) Exam War Room Roadmap Generator */
+    /** 7) Multimodal Vision Analyzer (Snap whiteboard, handout, or Korean Coursemos screenshot) */
+    suspend fun analyzeImageWithGemini(
+        jpegBytes: ByteArray,
+        note: String = "Translate any Korean academic text, explain key concepts clearly for an ADHD student, and list any deadlines or 2-minute next steps."
+    ): GeminiApiResult {
+        if (!prefs.hasGeminiKey()) {
+            return GeminiApiResult(
+                text = "📸 Image captured! Add a free Gemini API key in 'Connect Gemini' for instant in-app Vision analysis, OR tap 'Send to Gemini App' to analyze it in your Gemini Pro app.",
+                error = "NO_API_KEY"
+            )
+        }
+        val system = """
+            You are Sejong Pulse Vision, an ADHD-friendly academic tutor for a Sejong University student.
+            Analyze the photo/screenshot (Korean whiteboard, lecture slide, Coursemos notice, or math/coding problem).
+            Output crisp scannable sections:
+            1) Clear English Translation / Summary
+            2) Key Takeaway in 1 sentence
+            3) Action Items & Deadlines (if any)
+            4) Tiny 2-minute next step.
+        """.trimIndent()
+        return callGeminiDetailed(
+            model = "gemini-2.5-flash",
+            systemInstruction = system,
+            userPrompt = note,
+            imageJpegBytes = jpegBytes
+        )
+    }
+
+    /** 8) Exam War Room Roadmap Generator */
     suspend fun generateExamWarRoom(
         courses: List<CourseEntity>,
         assignments: List<AssignmentEntity>,
@@ -520,19 +633,41 @@ class GeminiEngine(private val prefs: SecurePrefs) {
             with 25-minute sprint blocks, active-recall checkpoints, and zero-guilt buffer days. Keep it crisp and scannable.
         """.trimIndent()
 
-        callGemini("gemini-2.5-pro", system, ctx, expectJson = false)?.let { return it }
+        callGeminiDetailed(prefs.geminiPreferredModel, system, ctx).text?.let { return it }
 
         return buildString {
-            appendLine("🛡️ **7-Day Exam War Room (ADHD-Safe)**")
+            appendLine("🛡️ 7-Day Exam War Room (ADHD-Safe)")
             appendLine()
-            appendLine("• **Days 1–2 (Low Friction)**: Finish all ${vods.count { it.attendanceStatus == "INCOMPLETE" }} unwatched VODs at 1.25x & tag confusing slides.")
-            appendLine("• **Days 3–4 (Active Recall)**: Run 15-min FSRS flashcard decks per course — focus on weak topics first.")
-            appendLine("• **Days 5–6 (Mock Sprints)**: 2 × 25-min timed practice problem sprints per subject with 10-min breaks.")
-            appendLine("• **Day 7 (Calm Buffer)**: Light Audio Overview listen + early sleep before exam.")
+            appendLine("• Days 1–2 (Low Friction): Finish all ${vods.count { it.attendanceStatus == "INCOMPLETE" }} unwatched VODs at 1.25x & tag confusing slides.")
+            appendLine("• Days 3–4 (Active Recall): Run 15-min FSRS flashcard decks per course — focus on weak topics first.")
+            appendLine("• Days 5–6 (Mock Sprints): 2 × 25-min timed practice problem sprints per subject with 10-min breaks.")
+            appendLine("• Day 7 (Calm Buffer): Light Audio Overview listen + early sleep before exam.")
         }
     }
 
-    /** Builds a zero-PII prompt for 1-tap sharing to the user's installed Gemini app (Google AI Pro). */
+    /** 9) Parses bulleted/numbered replies copied back from the user's Gemini Pro app into MicroSteps */
+    fun parseImportedGeminiSteps(pastedText: String): List<MicroStep> {
+        val lines = pastedText.lines()
+            .map { it.trim() }
+            .filter { it.length >= 6 }
+            .map { it.replace(Regex("""^(\d+[.)]\s*|[-*•⚡✅]+\s*)"""), "").trim() }
+            .filter { it.isNotBlank() && !it.startsWith("http") }
+            .take(6)
+
+        if (lines.isEmpty()) return emptyList()
+        return lines.mapIndexed { idx, line ->
+            val mins = Regex("""(\d+)\s*(?:m|min|mins|분)""").find(line)?.groupValues?.get(1)?.toIntOrNull()
+                ?: if (idx == 0) 2 else 5
+            MicroStep(
+                id = "imp_${idx + 1}_${UUID.randomUUID().toString().take(4)}",
+                text = line.take(88),
+                minutes = mins.coerceIn(1, 30),
+                done = false
+            )
+        }
+    }
+
+    /** Builds a zero-PII prompt for 1-tap direct launch into the user's Gemini app or Gemini Web. */
     fun buildGeminiAppSharePrompt(
         briefing: DailyBriefing,
         assignments: List<AssignmentEntity>,
@@ -541,7 +676,7 @@ class GeminiEngine(private val prefs: SecurePrefs) {
         extraQuestion: String? = null
     ): String = prefs.redactPii(buildString {
         appendLine("You are Sejong Pulse, my ADHD-specialized Chief-of-Staff & Socratic tutor at Sejong University.")
-        appendLine("Translate any Korean Coursemos jargon clearly, avoid overwhelming walls of text, and give me tiny 2-to-10 minute action steps.")
+        appendLine("Translate any Korean Coursemos jargon clearly, avoid walls of text, and give me tiny 2-to-10 minute numbered micro-steps.")
         appendLine()
         appendLine("HEADLINE: ${briefing.headline}")
         appendLine("NEXT 1 THING: ${briefing.nextOneThing.titleEn} (${briefing.nextOneThing.course}) — ${briefing.nextOneThing.dueInHuman}")
@@ -568,7 +703,7 @@ class GeminiEngine(private val prefs: SecurePrefs) {
         if (!extraQuestion.isNullOrBlank()) {
             appendLine("\nMY QUESTION:\n$extraQuestion")
         } else {
-            appendLine("\nPlease give me: (1) My exact Next 1 Thing with a 2-minute starter step, (2) Any urgent Korean notice translations, (3) A zero-guilt schedule for today.")
+            appendLine("\nReply with a short numbered checklist (5 tiny steps, Step 1 under 2 mins) so I can copy & import it straight back into Sejong Pulse!")
         }
     })
 }
